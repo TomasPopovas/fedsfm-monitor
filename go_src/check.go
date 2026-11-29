@@ -306,12 +306,15 @@ func RunMatching(clients []Customer, lists []*ListData) []ClientResult {
 
 // ---------- отпечаток входных данных ----------
 
+// fileFingerprint — отпечаток по содержимому, а не по пути и времени:
+// копия того же перечня в новой папке прогона не должна запускать
+// повторную проверку клиентов и слать ещё одно письмо.
 func fileFingerprint(path string) string {
-	st, err := os.Stat(path)
+	h, err := sha256File(path)
 	if err != nil {
 		return path + ":нет"
 	}
-	return fmt.Sprintf("%s:%d:%d", path, st.Size(), st.ModTime().Unix())
+	return h
 }
 
 // checkFingerprint учитывает содержимое файла клиентов и версии перечней.

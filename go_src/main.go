@@ -333,10 +333,16 @@ func runOnce(cfg Config) error {
 	}
 
 	dir := RunDir(cfg.OutputDir, startedAt)
+	// blind — лента событий не ответила, и каталоги качаются вслепую.
+	// Тогда только сверка содержимого с прошлыми копиями показывает,
+	// изменилось ли что-нибудь на самом деле.
+	blind := notifErr != nil && !cfg.ForceAll
 
 	// --- Шаг 4: каталоги ---
 	var manifest Manifest
 	okSections := map[string]bool{}
+	identical := map[string]bool{} // раздел, где скачанный файл совпал с прошлой копией
+	catalogStart := len(results)
 
 	for _, s := range cfg.Sources {
 		if !needCatalog[s.Section] {
@@ -359,6 +365,20 @@ func runOnce(cfg Config) error {
 		if err != nil {
 			log.Printf("ОШИБКА: %v", err)
 			results = append(results, ItemResult{Section: s.Section, Title: s.Title, Status: StatusError, Err: err})
+			continue
+		}
+
+		// Тот же файл уже сохранён раньше — второй копией не плодим.
+		archiveName := fmt.Sprintf("perechen_%s%s", s.Name, ext)
+		if prevRun, prevHash, ok := PreviousArchive(cfg.OutputDir, filepath.Base(dir), s.Section, archiveName); ok && prevHash == sha256Hex(data) {
+			okSections[s.Section] = true
+			identical[s.Section] = true
+			results = append(results, ItemResult{
+				Section: s.Section, Title: s.Title, Status: StatusUnchanged,
+				Note: "скачан повторно, содержимое совпадает с копией из папки " + prevRun + " — не сохранялся",
+			})
+			log.Printf("без изменений: %s/%s совпадает с копией из %s (sha256 %s...)",
+				s.Section, archiveName, prevRun, prevHash[:12])
 			continue
 		}
 
@@ -385,6 +405,21 @@ func runOnce(cfg Config) error {
 		})
 		log.Printf("сохранено: %s/%s (%.1f МБ, sha256 %s...)",
 			s.Section, saved.Archive, float64(saved.Bytes)/(1<<20), saved.SHA256[:12])
+	}
+
+	// Вслепую: если один формат перечня не скачался (портал отдал 504),
+	// а другой формат того же перечня совпал с прошлой копией, перечень
+	// не менялся — это не ошибка, а пропущенный дубль.
+	if blind {
+		for i := catalogStart; i < len(results); i++ {
+			r := &results[i]
+			if r.Status == StatusError && identical[r.Section] {
+				log.Printf("предупреждение: %s не скачан (%v), но другой формат перечня совпал с прошлой копией — перечень не менялся", r.Title, r.Err)
+				r.Status = StatusUnchanged
+				r.Note = fmt.Sprintf("не скачан (%v), но другой формат этого перечня совпал с прошлой копией — перечень не менялся", r.Err)
+				r.Err = nil
+			}
+		}
 	}
 
 	// --- Шаг 5: ленты ---
@@ -485,7 +520,9 @@ func runOnce(cfg Config) error {
 			log.Printf("предупреждение: не удалось записать манифест: %v", err)
 		}
 	}
-	if cfg.MakeLatest {
+	// Всё оказалось дублями — пустую папку прогона не оставляем.
+	dirRemoved := removeEmptyRunDir(dir)
+	if cfg.MakeLatest && !dirRemoved {
 		if err := UpdateLatestLink(cfg.OutputDir, dir); err != nil {
 			log.Printf("предупреждение: не удалось обновить симлинк latest: %v", err)
 		}
@@ -542,7 +579,16 @@ func runOnce(cfg Config) error {
 	if failed > 0 {
 		subject = fmt.Sprintf("rosfin: обновлено %d, с ошибкой %d", upd, failed)
 	}
-	if err := sendMail(cfg, subject, summarizeRun(savedDir, results)); err != nil {
+	body := summarizeRun(savedDir, results)
+	if blind {
+		if upd == 0 && failed == 0 {
+			subject = "rosfin: изменений нет (лента событий не ответила, сверено по содержимому)"
+		}
+		body = "ВНИМАНИЕ: лента событий личного кабинета не ответила:\r\n  " + notifErr.Error() + "\r\n" +
+			"Понять, какие перечни обновились, было нельзя, поэтому скачаны все каталоги\r\n" +
+			"и сверены с прошлыми копиями по содержимому (sha256). Совпавшие файлы не сохранялись.\r\n\r\n" + body
+	}
+	if err := sendMail(cfg, subject, body); err != nil {
 		log.Printf("почта: не удалось отправить уведомление: %v", err)
 	}
 

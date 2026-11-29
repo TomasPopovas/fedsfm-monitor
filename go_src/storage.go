@@ -148,17 +148,37 @@ func PruneOldRuns(base string, keep int) ([]string, error) {
 	// последняя версия легко окажется в одной из самых старых папок.
 	// Самую свежую папку каждого раздела не удаляем никогда — иначе
 	// проверке клиентов будет не по чему сверять.
+	//
+	// Защищается не только раздел целиком, но и каждый формат перечня
+	// (perechen_xml.zip, perechen_doc.zip, …): раздел мог скачаться частично —
+	// Word есть, а XML портал не отдал, — и тогда «самая свежая папка раздела»
+	// не содержит XML, а он лежит в папке постарше.
 	protected := map[string]bool{}
-	seenSection := map[string]bool{}
+	seen := map[string]bool{}
+	mark := func(key, run string) {
+		if !seen[key] {
+			seen[key] = true
+			protected[run] = true
+		}
+	}
 	for i := len(runs) - 1; i >= 0; i-- {
 		subs, err := os.ReadDir(filepath.Join(base, runs[i]))
 		if err != nil {
 			continue
 		}
 		for _, s := range subs {
-			if s.IsDir() && !seenSection[s.Name()] {
-				seenSection[s.Name()] = true
-				protected[runs[i]] = true
+			if !s.IsDir() {
+				continue
+			}
+			mark(s.Name(), runs[i])
+			files, err := os.ReadDir(filepath.Join(base, runs[i], s.Name()))
+			if err != nil {
+				continue
+			}
+			for _, f := range files {
+				if !f.IsDir() && strings.HasPrefix(f.Name(), "perechen_") && !strings.HasSuffix(f.Name(), ".tmp") {
+					mark(s.Name()+"/"+f.Name(), runs[i])
+				}
 			}
 		}
 	}

@@ -252,9 +252,12 @@ func summarizeRun(dir string, results []ItemResult) string {
 	}
 
 	if len(unchanged) > 0 {
-		sb.WriteString("БЕЗ ИЗМЕНЕНИЙ (не скачивалось):\r\n")
+		sb.WriteString("БЕЗ ИЗМЕНЕНИЙ:\r\n")
 		for _, r := range unchanged {
 			sb.WriteString(fmt.Sprintf("  [%s] %s\r\n", r.Section, r.Title))
+			if r.Note != "" {
+				sb.WriteString("    " + r.Note + "\r\n")
+			}
 		}
 		sb.WriteString("\r\n")
 	}
