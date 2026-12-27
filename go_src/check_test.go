@@ -45,7 +45,7 @@ const testTerrorXML = `<?xml version="1.0" encoding="UTF-8"?>
     </Субъект>
     <Субъект>
       <ИдСубъекта>1004</ИдСубъекта>
-      <ЮЛ><Наименование>ООО РОМАШКА</Наименование><ИНН>7700000000</ИНН></ЮЛ>
+      <Орг><Наименование>ООО РОМАШКА</Наименование><ИНН>7700000000</ИНН></Орг>
     </Субъект>
   </АктуальныйПеречень>
   <ПоследниеИсключенные>
@@ -156,7 +156,7 @@ func setupCheckDir(t *testing.T, rows [][]any) Config {
 }
 
 func TestParseLists(t *testing.T) {
-	ps, date, err := parseRosfinList([]byte(testTerrorXML))
+	ps, orgs, unknown, date, err := parseRosfinList([]byte(testTerrorXML))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +164,10 @@ func TestParseLists(t *testing.T) {
 		t.Fatalf("date = %q", date)
 	}
 	if len(ps) != 3 {
-		t.Fatalf("ожидалось 3 физлица (ЮЛ и исключённые не считаются), got %d", len(ps))
+		t.Fatalf("ожидалось 3 физлица (организации и исключённые не считаются), got %d", len(ps))
+	}
+	if unknown != 0 || len(orgs) != 1 || orgs[0].ID != "1004" || orgs[0].INNs[0] != "7700000000" || orgs[0].Names[0] != "РОМАШКА" {
+		t.Fatalf("юрлица: %+v", orgs)
 	}
 	p := ps[0]
 	if p.ID != "1001" || len(p.Names) != 2 || p.Names[0] != "ПЕТРОВ ПЕТР ПЕТРОВИЧ" ||
@@ -172,14 +175,17 @@ func TestParseLists(t *testing.T) {
 		t.Fatalf("неверный разбор: %+v", p)
 	}
 
-	mv, mdate, err := parseRosfinList([]byte(testMvkXML))
+	mv, _, _, mdate, err := parseRosfinList([]byte(testMvkXML))
 	if err != nil || mdate != "25.06.2026" || len(mv) != 2 {
 		t.Fatalf("МВК: %v %q %d", err, mdate, len(mv))
 	}
 
-	on, odate, err := parseOON([]byte(testOonXML))
+	on, oorgs, odate, err := parseOON([]byte(testOonXML))
 	if err != nil || odate != "15.10.2026" || len(on) != 1 {
 		t.Fatalf("ООН: %v %q %d", err, odate, len(on))
+	}
+	if len(oorgs) != 1 || oorgs[0].Display != "НЕ ЧЕЛОВЕК" {
+		t.Fatalf("юрлица ООН: %+v", oorgs)
 	}
 	if !contains(on[0].Names, "АХМЕД АЛИЕВ") || on[0].Docs[0] != "C123456" {
 		t.Fatalf("ООН: %+v", on[0])
@@ -211,9 +217,9 @@ func cust(s, n, p, dob, inn, snils, pass string) Customer {
 }
 
 func TestMatchLevels(t *testing.T) {
-	ps, _, _ := parseRosfinList([]byte(testTerrorXML))
+	ps, _, _, _, _ := parseRosfinList([]byte(testTerrorXML))
 	petrov, sidorov, ivanov := ps[0], ps[1], ps[2]
-	on, _, _ := parseOON([]byte(testOonXML))
+	on, _, _, _ := parseOON([]byte(testOonXML))
 
 	cases := []struct {
 		name string
@@ -269,7 +275,7 @@ func TestReadClientsIssues(t *testing.T) {
 		{nil, nil, nil, nil, nil, nil, nil, nil},
 		{"Кузнeцов", "Андрей", nil, 31109.0, nil, nil, nil, nil},
 	})
-	cl, issues, err := ReadClients(cfg.CheckFile)
+	cl, _, issues, err := ReadClients(cfg.CheckFile)
 	if err != nil {
 		t.Fatal(err)
 	}

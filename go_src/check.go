@@ -7,16 +7,20 @@ package main
 // файл клиентов или любой из трёх перечней. Так новая выгрузка перечня или
 // новая версия списка клиентов дают ровно одну проверку и одно письмо.
 //
-// Уровни результата по клиенту и перечню:
+// Уровни результата по физлицу и перечню:
 //   СОВПАДЕНИЕ        — совпал ИНН, СНИЛС или паспорт; либо ФИО целиком + дата
 //                       рождения (или год, если в перечне есть только год).
 //   ТРЕБУЕТ ПРОВЕРКИ  — ФИО совпало, но дату сравнить нельзя (нет у клиента
 //                       или в перечне); фамилия + имя + дата рождения при
 //                       другом отчестве; фамилия + дата рождения при другом
 //                       имени (типичная опечатка).
+//   ПРЕДУПРЕЖДЕНИЕ    — имя другое, но совпали дата рождения и адрес; либо
+//                       совпал весь адрес, включая квартиру; либо тёзка с
+//                       другой датой рождения живёт в том же доме.
 //   нет               — всё остальное. Полные тёзки с другой датой рождения
 //                       совпадением не считаются, но перечисляются на листе
 //                       «Совпадения» для сведения.
+// Уровни для юрлиц — в orgs.go.
 
 import (
 	"crypto/sha256"
@@ -33,14 +37,20 @@ import (
 const (
 	LevelNone     = 0
 	LevelNamesake = 1 // тёзка, ДР отличается — только для сведения
-	LevelPossible = 2
-	LevelMatch    = 3
+	LevelWarning  = 2 // совпали адрес и дата рождения (или весь адрес), но не имя
+	LevelPossible = 3
+	LevelMatch    = 4
 )
 
-// Hit — найденная связь клиента с лицом из перечня.
+// checkRules — версия правил сверки. Входит в отпечаток: после обновления
+// правил тот же список проверяется заново.
+const checkRules = "rules-3"
+
+// Hit — найденная связь клиента с лицом или организацией из перечня.
 type Hit struct {
 	List   *ListData
-	Person ListPerson
+	Person ListPerson // если Org == nil
+	Org    *ListOrg
 	Level  int
 	Why    []string
 }
@@ -52,9 +62,11 @@ type ClientResult struct {
 }
 
 // Level — наихудший уровень по перечню key ("" — по всем).
-func (r ClientResult) Level(key string) int {
+func (r ClientResult) Level(key string) int { return hitsLevel(r.Hits, key) }
+
+func hitsLevel(hits []Hit, key string) int {
 	lvl := LevelNone
-	for _, h := range r.Hits {
+	for _, h := range hits {
 		if (key == "" || h.List.Key == key) && h.Level > lvl {
 			lvl = h.Level
 		}
@@ -69,9 +81,11 @@ type CheckResult struct {
 	OutputDir   string
 	Lists       []*ListData
 	Results     []ClientResult
+	Orgs        []OrgResult
 	Issues      []Issue
 	Matches     int // клиентов с совпадением
 	Possible    int // клиентов, требующих проверки
+	Warnings    int // клиентов с предупреждением
 	ReportPath  string
 }
 
@@ -189,6 +203,13 @@ func MatchClient(c Customer, p ListPerson, oon bool) (int, []string) {
 		why = append(why, "год рождения")
 	}
 
+	addr, _ := bestAddr(c.Addrs, p.Addrs)
+	// Дата рождения редко совпадает случайно, поэтому с ней достаточно улицы;
+	// без неё нужен дом.
+	if addr >= AddrHouse || (addr == AddrStreet && dobEq) {
+		why = append(why, addrWhy(addr))
+	}
+
 	switch {
 	case strong:
 		return LevelMatch, why
@@ -202,14 +223,23 @@ func MatchClient(c Customer, p ListPerson, oon bool) (int, []string) {
 		return LevelPossible, append(why, "дату рождения сравнить нельзя")
 	case surnameEq && dobEq:
 		return LevelPossible, why
+	case (nameExact || nameSurName) && dobKnownDiff && addr >= AddrHouse:
+		return LevelWarning, append(why, "дата рождения другая")
 	case nameExact && dobKnownDiff:
 		return LevelNamesake, append(why, "дата рождения другая")
+	case dobEq && addr >= AddrStreet, yearEq && addr >= AddrHouse:
+		return LevelWarning, append(why, "ФИО другое")
+	case addr == AddrFull && dobKnownDiff:
+		return LevelWarning, append(why, "ФИО и дата рождения другие")
+	case addr == AddrFull:
+		return LevelWarning, append(why, "ФИО другое, дату рождения сравнить нельзя")
 	}
 	return LevelNone, nil
 }
 
 // listIndex — индекс перечня: ключ -> номера лиц. Ключи — слова имён
-// (покрывают фамилию в любом порядке и другие имена), ИНН, СНИЛС, документы.
+// (покрывают фамилию в любом порядке и другие имена), ИНН, СНИЛС, документы,
+// дата рождения и улица с домом.
 type listIndex map[string][]int
 
 func buildIndex(persons []ListPerson) listIndex {
@@ -241,6 +271,16 @@ func buildIndex(persons []ListPerson) listIndex {
 		for _, v := range p.Docs {
 			add("d:"+v, i)
 		}
+		if len(p.Addrs) > 0 { // без адреса дата рождения сама по себе ничего не даёт
+			for _, v := range p.DOBs {
+				add("b:"+v, i)
+			}
+		}
+		for _, a := range p.Addrs {
+			for _, k := range a.indexKeys() {
+				add(k, i)
+			}
+		}
 	}
 	return idx
 }
@@ -252,7 +292,14 @@ func (idx listIndex) candidates(c Customer) []int {
 	if f := tokens(c.normSurname); len(f) > 0 {
 		first = f[0] // «ПЕТРОВ ВОДКИН» ищем по «ПЕТРОВ»: в индексе отдельные слова
 	}
-	for _, k := range []string{"n:" + first, "i:" + c.INN, "s:" + c.SNILS, "d:" + c.Passport} {
+	keys := []string{"n:" + first, "i:" + c.INN, "s:" + c.SNILS, "d:" + c.Passport}
+	if len(c.Addrs) > 0 {
+		keys = append(keys, "b:"+c.DOB)
+	}
+	for _, a := range c.Addrs {
+		keys = append(keys, a.indexKeys()...)
+	}
+	for _, k := range keys {
 		if len(k) <= 2 {
 			continue
 		}
@@ -267,39 +314,96 @@ func (idx listIndex) candidates(c Customer) []int {
 	return out
 }
 
-// RunMatching сверяет всех клиентов со всеми перечнями.
-func RunMatching(clients []Customer, lists []*ListData) []ClientResult {
+// matchPersons сверяет одного человека с лицами перечня.
+func matchPersons(c Customer, l *ListData, idx listIndex) []Hit {
+	var hits []Hit
+	seen := map[string]int{}
+	for _, pi := range idx.candidates(c) {
+		p := l.Persons[pi]
+		lvl, why := MatchClient(c, p, l.Key == "oon")
+		if lvl == LevelNone {
+			continue
+		}
+		h := Hit{List: l, Person: p, Level: lvl, Why: why}
+		key := p.ID + "|" + p.Display
+		if at, dup := seen[key]; dup { // одно лицо в нескольких решениях МВК
+			if lvl > hits[at].Level {
+				hits[at] = h
+			}
+			continue
+		}
+		seen[key] = len(hits)
+		hits = append(hits, h)
+	}
+	return hits
+}
+
+func sortHits(hits []Hit) {
+	sort.SliceStable(hits, func(a, b int) bool { return hits[a].Level > hits[b].Level })
+}
+
+func buildIndexes(lists []*ListData) []listIndex {
 	indexes := make([]listIndex, len(lists))
 	for i, l := range lists {
 		if l.Err == nil {
 			indexes[i] = buildIndex(l.Persons)
 		}
 	}
+	return indexes
+}
+
+// RunMatching сверяет всех клиентов со всеми перечнями.
+func RunMatching(clients []Customer, lists []*ListData) []ClientResult {
+	return matchClients(clients, lists, buildIndexes(lists))
+}
+
+func matchClients(clients []Customer, lists []*ListData, indexes []listIndex) []ClientResult {
 	results := make([]ClientResult, len(clients))
 	for i, c := range clients {
 		results[i].Customer = c
 		for li, l := range lists {
+			if l.Err == nil {
+				results[i].Hits = append(results[i].Hits, matchPersons(c, l, indexes[li])...)
+			}
+		}
+		sortHits(results[i].Hits)
+	}
+	return results
+}
+
+// matchOrgs сверяет организации; ИП — ещё и с физлицами.
+func matchOrgs(orgs []OrgClient, lists []*ListData, indexes []listIndex) []OrgResult {
+	results := make([]OrgResult, len(orgs))
+	for i, o := range orgs {
+		res := &results[i]
+		res.Org = o
+		for li, l := range lists {
 			if l.Err != nil {
 				continue
 			}
-			seen := map[string]bool{}
-			for _, pi := range indexes[li].candidates(c) {
-				p := l.Persons[pi]
-				lvl, why := MatchClient(c, p, l.Key == "oon")
+			seen := map[string]int{}
+			for oi := range l.Orgs {
+				p := &l.Orgs[oi]
+				lvl, why := MatchOrg(o, *p)
 				if lvl == LevelNone {
 					continue
 				}
+				h := Hit{List: l, Org: p, Level: lvl, Why: why}
 				key := p.ID + "|" + p.Display
-				if seen[key] { // одно лицо в нескольких решениях МВК
+				if at, dup := seen[key]; dup {
+					if lvl > res.Hits[at].Level {
+						res.Hits[at] = h
+					}
 					continue
 				}
-				seen[key] = true
-				results[i].Hits = append(results[i].Hits, Hit{List: l, Person: p, Level: lvl, Why: why})
+				seen[key] = len(res.Hits)
+				res.Hits = append(res.Hits, h)
+			}
+			if o.person != nil {
+				res.Hits = append(res.Hits, matchPersons(*o.person, l, indexes[li])...)
 			}
 		}
-		sort.SliceStable(results[i].Hits, func(a, b int) bool {
-			return results[i].Hits[a].Level > results[i].Hits[b].Level
-		})
+		sortHits(res.Hits)
 	}
 	return results
 }
@@ -320,6 +424,7 @@ func fileFingerprint(path string) string {
 // checkFingerprint учитывает содержимое файла клиентов и версии перечней.
 func checkFingerprint(clientsFile string, base string) string {
 	h := sha256.New()
+	h.Write([]byte(checkRules + "|"))
 	if data, err := os.ReadFile(clientsFile); err == nil {
 		h.Write(data)
 	}
@@ -370,8 +475,8 @@ func RunClientCheck(cfg Config, force bool) error {
 		// Отпечаток не сохраняем: при следующем запуске попробуем снова.
 		return err
 	}
-	log.Printf("проверка клиентов: клиентов %d, совпадений %d, требуют проверки %d, замечаний %d, отчёт %s (%s)",
-		len(res.Results), res.Matches, res.Possible, len(res.Issues), res.ReportPath, time.Since(started).Round(time.Millisecond))
+	log.Printf("проверка клиентов: физлиц %d, юрлиц %d, совпадений %d, требуют проверки %d, предупреждений %d, замечаний %d, отчёт %s (%s)",
+		len(res.Results), len(res.Orgs), res.Matches, res.Possible, res.Warnings, len(res.Issues), res.ReportPath, time.Since(started).Round(time.Millisecond))
 
 	subject, body := checkMail(res)
 	var atts []MailAttachment
@@ -396,6 +501,7 @@ func RunClientCheck(cfg Config, force bool) error {
 		LastReport:  res.ReportPath,
 		Matches:     res.Matches,
 		Possible:    res.Possible,
+		Warnings:    res.Warnings,
 	}
 	if err := SaveState(cfg.OutputDir, state); err != nil {
 		log.Printf("предупреждение: не удалось сохранить state.json: %v", err)
@@ -407,11 +513,11 @@ func RunClientCheck(cfg Config, force bool) error {
 func CheckClients(cfg Config) (*CheckResult, error) {
 	res := &CheckResult{At: time.Now(), ClientsFile: cfg.CheckFile, OutputDir: cfg.OutputDir}
 
-	clients, issues, err := ReadClients(cfg.CheckFile)
+	clients, orgs, issues, err := ReadClients(cfg.CheckFile)
 	if err != nil {
 		return nil, fmt.Errorf("список клиентов %s: %w", filepath.Base(cfg.CheckFile), err)
 	}
-	if len(clients) == 0 {
+	if len(clients)+len(orgs) == 0 {
 		return nil, fmt.Errorf("в файле %s не найдено ни одного клиента", filepath.Base(cfg.CheckFile))
 	}
 	res.Issues = issues
@@ -423,21 +529,31 @@ func CheckClients(cfg Config) (*CheckResult, error) {
 			log.Printf("проверка клиентов: %s: %v", l.Short, l.Err)
 		} else {
 			okLists++
-			log.Printf("проверка клиентов: %s от %s — физлиц %d (%s)", l.Short, l.Date, len(l.Persons), l.File)
+			log.Printf("проверка клиентов: %s от %s — физлиц %d, юрлиц %d (%s)", l.Short, l.Date, len(l.Persons), len(l.Orgs), l.File)
 		}
 	}
 	if okLists == 0 {
 		return nil, fmt.Errorf("не удалось загрузить ни один перечень")
 	}
 
-	res.Results = RunMatching(clients, res.Lists)
-	for _, r := range res.Results {
-		switch r.Level("") {
+	indexes := buildIndexes(res.Lists)
+	res.Results = matchClients(clients, res.Lists, indexes)
+	res.Orgs = matchOrgs(orgs, res.Lists, indexes)
+	count := func(lvl int) {
+		switch lvl {
 		case LevelMatch:
 			res.Matches++
 		case LevelPossible:
 			res.Possible++
+		case LevelWarning:
+			res.Warnings++
 		}
+	}
+	for _, r := range res.Results {
+		count(r.Level(""))
+	}
+	for _, r := range res.Orgs {
+		count(r.Level(""))
 	}
 
 	data, err := BuildReport(res)
@@ -479,51 +595,169 @@ func ruDate(iso string) string {
 	return iso
 }
 
-func hitText(h Hit) string {
-	var b strings.Builder
-	b.WriteString(h.Person.Display)
+// who — кто в перечне: имя и дата рождения.
+func (h Hit) who() string {
+	if h.Org != nil {
+		return h.Org.Display
+	}
+	who := h.Person.Display
 	if len(h.Person.DOBs) > 0 {
 		var ds []string
 		for _, d := range h.Person.DOBs {
 			ds = append(ds, ruDate(d))
 		}
-		b.WriteString(", ДР " + strings.Join(ds, " / "))
+		who += ", ДР " + strings.Join(ds, " / ")
 	} else if len(h.Person.Years) > 0 {
-		b.WriteString(", год рожд. " + strings.Join(h.Person.Years, " / "))
+		who += ", год рожд. " + strings.Join(h.Person.Years, " / ")
 	}
-	if h.Person.ID != "" {
-		b.WriteString(" (№ " + h.Person.ID + ")")
-	}
-	b.WriteString("; совпало: " + strings.Join(h.Why, ", "))
-	return b.String()
+	return who
 }
 
-func cellFor(r ClientResult, l *ListData) WCell {
+func (h Hit) id() string {
+	if h.Org != nil {
+		return h.Org.ID
+	}
+	return h.Person.ID
+}
+
+func (h Hit) addrs() []Address {
+	if h.Org != nil {
+		return h.Org.Addrs
+	}
+	return h.Person.Addrs
+}
+
+func hitText(h Hit) string {
+	s := h.who()
+	if id := h.id(); id != "" {
+		s += " (№ " + id + ")"
+	}
+	return s + "; " + "признаки: " + strings.Join(h.Why, ", ")
+}
+
+func levelName(lvl int) (string, int) {
+	switch lvl {
+	case LevelMatch:
+		return "СОВПАДЕНИЕ", StMatch
+	case LevelPossible:
+		return "требует проверки", StPossible
+	case LevelWarning:
+		return "предупреждение", StWarn
+	}
+	return "для сведения", StCell
+}
+
+func cellFor(hits []Hit, l *ListData) WCell {
 	if l.Err != nil {
 		return WCell{Text: "не проверено: перечень недоступен", Style: StPossible}
 	}
-	var parts []string
-	lvl := r.Level(l.Key)
-	for _, h := range r.Hits {
-		if h.List.Key != l.Key || h.Level < LevelPossible {
+	var lines []string
+	for _, h := range hits { // отсортированы от худшего уровня
+		if h.List.Key != l.Key || h.Level < LevelWarning {
 			continue
 		}
-		parts = append(parts, hitText(h))
+		name, _ := levelName(h.Level)
+		r := []rune(name)
+		lines = append(lines, strings.ToUpper(string(r[0]))+string(r[1:])+": "+hitText(h))
 	}
-	switch lvl {
-	case LevelMatch:
-		return WCell{Text: "СОВПАДЕНИЕ: " + strings.Join(parts, "\n"), Style: StMatch}
-	case LevelPossible:
-		return WCell{Text: "Требует проверки: " + strings.Join(parts, "\n"), Style: StPossible}
+	if len(lines) == 0 {
+		return WCell{Text: "Совпадений не выявлено", Style: StOK}
 	}
-	return WCell{Text: "Совпадений не выявлено", Style: StOK}
+	_, style := levelName(hitsLevel(hits, l.Key))
+	return WCell{Text: strings.Join(lines, "\n"), Style: style}
+}
+
+// listHeaders — заголовки колонок с перечнями.
+func listHeaders(lists []*ListData) []WCell {
+	var out []WCell
+	for _, l := range lists {
+		t := l.Title
+		if l.Date != "" {
+			t += " от " + l.Date
+		}
+		out = append(out, WCell{Text: t, Style: StHeader})
+	}
+	return out
+}
+
+// orgSheet — лист результатов по юрлицам.
+func orgSheet(res *CheckResult) *WSheet {
+	sh := &WSheet{Name: "Юридические лица", Widths: []float64{5, 34, 14, 17, 34}, Heights: map[int]float64{}}
+	for range res.Lists {
+		sh.Widths = append(sh.Widths, 38)
+	}
+	last := colName(4 + len(res.Lists))
+	r := sh.Add(WCell{Text: "Результаты проверки юридических лиц", Style: StTitle})
+	sh.Merges = append(sh.Merges, fmt.Sprintf("A%d:%s%d", r+1, last, r+1))
+	sh.Heights[r] = 21
+	r = sh.Add(WCell{Text: "Дата проверки: " + res.At.Format("02.01.2006 15:04") + "     Проверено юридических лиц: " + fmt.Sprint(len(res.Orgs)), Style: StWrap})
+	sh.Merges = append(sh.Merges, fmt.Sprintf("A%d:%s%d", r+1, last, r+1))
+	sh.Add()
+	header := []WCell{{Text: "№", Style: StHeader}, {Text: "Название", Style: StHeader}, {Text: "ИНН", Style: StHeader},
+		{Text: "ОГРН", Style: StHeader}, {Text: "Адрес", Style: StHeader}}
+	sh.Heights[sh.Add(append(header, listHeaders(res.Lists)...)...)] = 120
+	for i, or := range res.Orgs {
+		row := []WCell{{Text: fmt.Sprint(i + 1), Style: StCell}, {Text: or.Org.Name, Style: StCell}, {Text: or.Org.INN, Style: StCell},
+			{Text: or.Org.OGRN, Style: StCell}, {Text: addrTexts(or.Org.Addrs), Style: StCell}}
+		for _, l := range res.Lists {
+			c := cellFor(or.Hits, l)
+			if l.Err == nil && l.OrgErr != nil {
+				note := "НЕ ПРОВЕРЕНО: юрлица перечня не прочитаны"
+				if c.Style != StOK {
+					note = c.Text + "\n" + note
+				} else {
+					c.Style = StPossible
+				}
+				c.Text = note
+			}
+			row = append(row, c)
+		}
+		sh.Add(row...)
+	}
+	return sh
+}
+
+// hitsSheet — лист «Совпадения»: все найденные связи; nil, если их нет.
+func hitsSheet(res *CheckResult) *WSheet {
+	sh := &WSheet{Name: "Совпадения", Widths: []float64{9, 7, 32, 13, 32, 22, 16, 38, 38, 18, 34}, Heights: map[int]float64{}}
+	sh.Add(WCell{Text: "Найденные связи с перечнями", Style: StTitle})
+	sh.Add()
+	var hdr []WCell
+	for _, t := range []string{"Тип", "№", "Клиент", "ДР / ИНН", "Адрес клиента", "Перечень", "№ в перечне", "Лицо в перечне", "Адрес в перечне", "Результат", "Признаки"} {
+		hdr = append(hdr, WCell{Text: t, Style: StHeader})
+	}
+	sh.Heights[sh.Add(hdr...)] = 30
+	n := 0
+	add := func(kind string, num int, name, ident string, addrs []Address, hits []Hit) {
+		for _, h := range hits {
+			n++
+			lvl, st := levelName(h.Level)
+			var row []WCell
+			for _, t := range []string{kind, fmt.Sprint(num), name, ident, addrTexts(addrs), h.List.Short + " от " + h.List.Date,
+				h.id(), h.who(), addrTexts(h.addrs()), lvl, strings.Join(h.Why, ", ")} {
+				row = append(row, WCell{Text: t, Style: StCell})
+			}
+			row[9].Style = st
+			sh.Add(row...)
+		}
+	}
+	for i, r := range res.Results {
+		add("физлицо", i+1, r.Customer.FullName(), ruDate(r.Customer.DOB), r.Customer.Addrs, r.Hits)
+	}
+	for i, r := range res.Orgs {
+		add("юрлицо", i+1, r.Org.Title(), r.Org.INN, r.Org.Addrs, r.Hits)
+	}
+	if n == 0 {
+		return nil
+	}
+	return sh
 }
 
 // BuildReport собирает xlsx-отчёт.
 func BuildReport(res *CheckResult) ([]byte, error) {
 	main := &WSheet{Name: "Результаты проверки", Heights: map[int]float64{}}
-	ncols := 4 + len(res.Lists)
-	main.Widths = []float64{5, 34, 15, 13}
+	ncols := 5 + len(res.Lists)
+	main.Widths = []float64{5, 34, 15, 13, 32}
 	for range res.Lists {
 		main.Widths = append(main.Widths, 38)
 	}
@@ -533,19 +767,13 @@ func BuildReport(res *CheckResult) ([]byte, error) {
 	main.Merges = append(main.Merges, fmt.Sprintf("A%d:%s%d", r+1, last, r+1))
 	main.Heights[r] = 21
 	r = main.Add(WCell{Text: "Дата проверки: " + res.At.Format("02.01.2006 15:04") +
-		"     Список клиентов: " + filepath.Base(res.ClientsFile) + "     Проверено клиентов: " + fmt.Sprint(len(res.Results)), Style: StWrap})
+		"     Список клиентов: " + filepath.Base(res.ClientsFile) + "     Физических лиц: " + fmt.Sprint(len(res.Results)) + "     Юридических лиц: " + fmt.Sprint(len(res.Orgs)), Style: StWrap})
 	main.Merges = append(main.Merges, fmt.Sprintf("A%d:%s%d", r+1, last, r+1))
 	main.Add()
 
-	header := []WCell{{Text: "№", Style: StHeader}, {Text: "ФИО", Style: StHeader}, {Text: "ИНН", Style: StHeader}, {Text: "Дата рождения", Style: StHeader}}
-	for _, l := range res.Lists {
-		t := l.Title
-		if l.Date != "" {
-			t += " от " + l.Date
-		}
-		header = append(header, WCell{Text: t, Style: StHeader})
-	}
-	hr := main.Add(header...)
+	header := []WCell{{Text: "№", Style: StHeader}, {Text: "ФИО", Style: StHeader}, {Text: "ИНН", Style: StHeader},
+		{Text: "Дата рождения", Style: StHeader}, {Text: "Адрес", Style: StHeader}}
+	hr := main.Add(append(header, listHeaders(res.Lists)...)...)
 	main.Heights[hr] = 120
 
 	for i, cr := range res.Results {
@@ -555,16 +783,17 @@ func BuildReport(res *CheckResult) ([]byte, error) {
 			{Text: c.FullName(), Style: StCell},
 			{Text: c.INN, Style: StCell},
 			{Text: ruDate(c.DOB), Style: StCell},
+			{Text: addrTexts(c.Addrs), Style: StCell},
 		}
 		for _, l := range res.Lists {
-			row = append(row, cellFor(cr, l))
+			row = append(row, cellFor(cr.Hits, l))
 		}
 		main.Add(row...)
 	}
 	main.Add()
 
 	var concl strings.Builder
-	concl.WriteString(fmt.Sprintf("Заключение. Проверено клиентов: %d. ", len(res.Results)))
+	concl.WriteString(fmt.Sprintf("Заключение. Проверено физических лиц: %d, юридических лиц: %d. ", len(res.Results), len(res.Orgs)))
 	switch {
 	case res.Matches > 0:
 		concl.WriteString(fmt.Sprintf("ВЫЯВЛЕНЫ СОВПАДЕНИЯ: %d клиент(а/ов) — см. красные ячейки и лист «Совпадения». ", res.Matches))
@@ -576,10 +805,15 @@ func BuildReport(res *CheckResult) ([]byte, error) {
 	if res.Possible > 0 {
 		concl.WriteString(fmt.Sprintf("Требуют ручной проверки: %d клиент(а/ов) — см. жёлтые ячейки. ", res.Possible))
 	}
-	concl.WriteString("Сверка выполнена по ФИО (включая другие имена из перечня), дате рождения, ИНН, СНИЛС и серии/номеру паспорта.")
+	if res.Warnings > 0 {
+		concl.WriteString(fmt.Sprintf("Предупреждения (совпал адрес): %d клиент(а/ов) — см. оранжевые ячейки. ", res.Warnings))
+	}
+	concl.WriteString("Физические лица сверены по ФИО (включая другие имена из перечня), дате рождения, ИНН, СНИЛС, серии/номеру паспорта и адресу; юридические — по названию, ИНН, ОГРН и адресу.")
 	for _, l := range res.Lists {
 		if l.Err != nil {
 			concl.WriteString(" ВНИМАНИЕ: " + l.Short + " не проверен — " + l.Err.Error() + ".")
+		} else if l.OrgErr != nil {
+			concl.WriteString(" ВНИМАНИЕ: юридические лица не проверены по списку «" + l.Short + "» — " + l.OrgErr.Error() + ".")
 		}
 	}
 	severe := 0
@@ -615,55 +849,21 @@ func BuildReport(res *CheckResult) ([]byte, error) {
 
 	sheets := []*WSheet{main}
 
-	// Лист совпадений.
-	var hitsSheet *WSheet
-	for i, cr := range res.Results {
-		for _, h := range cr.Hits {
-			if hitsSheet == nil {
-				hitsSheet = &WSheet{Name: "Совпадения", Widths: []float64{5, 30, 13, 22, 16, 38, 18, 30}, Heights: map[int]float64{}}
-				hitsSheet.Add(WCell{Text: "Найденные связи с перечнями", Style: StTitle})
-				hitsSheet.Add()
-				hr := hitsSheet.Add(
-					WCell{Text: "№ клиента", Style: StHeader}, WCell{Text: "Клиент", Style: StHeader},
-					WCell{Text: "ДР клиента", Style: StHeader}, WCell{Text: "Перечень", Style: StHeader},
-					WCell{Text: "№ в перечне", Style: StHeader}, WCell{Text: "Лицо в перечне", Style: StHeader},
-					WCell{Text: "Результат", Style: StHeader}, WCell{Text: "Что совпало", Style: StHeader})
-				hitsSheet.Heights[hr] = 30
-			}
-			st, lvl := StCell, "для сведения: тёзка"
-			switch h.Level {
-			case LevelMatch:
-				st, lvl = StMatch, "СОВПАДЕНИЕ"
-			case LevelPossible:
-				st, lvl = StPossible, "требует проверки"
-			}
-			who := h.Person.Display
-			if len(h.Person.DOBs) > 0 {
-				var ds []string
-				for _, d := range h.Person.DOBs {
-					ds = append(ds, ruDate(d))
-				}
-				who += ", ДР " + strings.Join(ds, " / ")
-			}
-			hitsSheet.Add(
-				WCell{Text: fmt.Sprint(i + 1), Style: StCell}, WCell{Text: cr.Customer.FullName(), Style: StCell},
-				WCell{Text: ruDate(cr.Customer.DOB), Style: StCell}, WCell{Text: h.List.Short + " от " + h.List.Date, Style: StCell},
-				WCell{Text: h.Person.ID, Style: StCell}, WCell{Text: who, Style: StCell},
-				WCell{Text: lvl, Style: st}, WCell{Text: strings.Join(h.Why, ", "), Style: StCell})
-		}
+	if len(res.Orgs) > 0 {
+		sheets = append(sheets, orgSheet(res))
 	}
-	if hitsSheet != nil {
-		sheets = append(sheets, hitsSheet)
+	if h := hitsSheet(res); h != nil {
+		sheets = append(sheets, h)
 	}
 
 	// Лист замечаний.
 	if len(res.Issues) > 0 {
-		is := &WSheet{Name: "Замечания к списку", Widths: []float64{9, 32, 15, 45, 50, 14}, Heights: map[int]float64{}}
+		is := &WSheet{Name: "Замечания к списку", Widths: []float64{12, 9, 32, 15, 45, 50, 14}, Heights: map[int]float64{}}
 		is.Add(WCell{Text: "Замечания к файлу «" + filepath.Base(res.ClientsFile) + "»", Style: StTitle})
 		is.Add(WCell{Text: "Существенные замечания влияют на точность проверки — их нужно исправить в файле. Остальные — к сведению или уже исправлены автоматически.", Style: StWrap})
-		is.Merges = append(is.Merges, "A2:F2")
+		is.Merges = append(is.Merges, "A2:G2")
 		is.Add()
-		hr := is.Add(WCell{Text: "Строка в файле", Style: StHeader}, WCell{Text: "Клиент", Style: StHeader},
+		hr := is.Add(WCell{Text: "Лист", Style: StHeader}, WCell{Text: "Строка в файле", Style: StHeader}, WCell{Text: "Клиент", Style: StHeader},
 			WCell{Text: "Поле", Style: StHeader}, WCell{Text: "Замечание", Style: StHeader},
 			WCell{Text: "Что сделано / последствия", Style: StHeader}, WCell{Text: "Важность", Style: StHeader})
 		is.Heights[hr] = 30
@@ -672,6 +872,9 @@ func BuildReport(res *CheckResult) ([]byte, error) {
 			if sorted[a].Severe != sorted[b].Severe {
 				return sorted[a].Severe
 			}
+			if sorted[a].Sheet != sorted[b].Sheet {
+				return false // порядок листов — как в файле
+			}
 			return sorted[a].Row < sorted[b].Row
 		})
 		for _, x := range sorted {
@@ -679,7 +882,7 @@ func BuildReport(res *CheckResult) ([]byte, error) {
 			if x.Severe {
 				imp, st = "существенное", StPossible
 			}
-			is.Add(WCell{Text: fmt.Sprint(x.Row), Style: StCell}, WCell{Text: x.Customer, Style: StCell},
+			is.Add(WCell{Text: x.Sheet, Style: StCell}, WCell{Text: fmt.Sprint(x.Row), Style: StCell}, WCell{Text: x.Customer, Style: StCell},
 				WCell{Text: x.Field, Style: StCell}, WCell{Text: x.Problem, Style: StCell},
 				WCell{Text: x.Action, Style: StCell}, WCell{Text: imp, Style: st})
 		}
@@ -687,6 +890,16 @@ func BuildReport(res *CheckResult) ([]byte, error) {
 	}
 
 	return WriteWorkbook(sheets)
+}
+
+// orgListErr: хотя бы в одном перечне не прочитались юрлица.
+func (res *CheckResult) orgListErr() bool {
+	for _, l := range res.Lists {
+		if l.OrgErr != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // checkMail — тема и текст письма по итогам проверки.
@@ -697,6 +910,10 @@ func checkMail(res *CheckResult) (string, string) {
 		subject = fmt.Sprintf("ВНИМАНИЕ! rosfin: СОВПАДЕНИЕ при проверке клиентов (%d)", res.Matches)
 	case res.Possible > 0:
 		subject = fmt.Sprintf("rosfin: проверка клиентов — требуется ручная проверка (%d)", res.Possible)
+	case res.orgListErr() && len(res.Orgs) > 0:
+		subject = "rosfin: проверка клиентов — юрлица проверены НЕ ПОЛНОСТЬЮ"
+	case res.Warnings > 0:
+		subject = fmt.Sprintf("rosfin: проверка клиентов — предупреждения: совпал адрес (%d)", res.Warnings)
 	default:
 		subject = "rosfin: проверка клиентов — совпадений нет"
 	}
@@ -710,24 +927,30 @@ func checkMail(res *CheckResult) (string, string) {
 		if l.Err != nil {
 			b.WriteString("  " + l.Short + ": НЕ ПРОВЕРЕН — " + l.Err.Error() + "\r\n")
 		} else {
-			b.WriteString(fmt.Sprintf("  %s от %s (физлиц: %d)\r\n", l.Short, l.Date, len(l.Persons)))
+			b.WriteString(fmt.Sprintf("  %s от %s (физлиц: %d, юрлиц: %d)\r\n", l.Short, l.Date, len(l.Persons), len(l.Orgs)))
+			if l.OrgErr != nil {
+				b.WriteString("    ВНИМАНИЕ: юридические лица по этому перечню НЕ ПРОВЕРЕНЫ — " + l.OrgErr.Error() + "\r\n")
+			}
 		}
 	}
-	b.WriteString(fmt.Sprintf("\r\nПроверено клиентов: %d\r\nСовпадений: %d\r\nТребуют ручной проверки: %d\r\n",
-		len(res.Results), res.Matches, res.Possible))
-	if res.Matches+res.Possible > 0 {
+	b.WriteString(fmt.Sprintf("\r\nПроверено физических лиц: %d\r\nПроверено юридических лиц: %d\r\nСовпадений: %d\r\nТребуют ручной проверки: %d\r\nПредупреждений: %d\r\n",
+		len(res.Results), len(res.Orgs), res.Matches, res.Possible, res.Warnings))
+	if res.Matches+res.Possible+res.Warnings > 0 {
 		b.WriteString("\r\nПодробности:\r\n")
-		for i, r := range res.Results {
-			for _, h := range r.Hits {
-				if h.Level < LevelPossible {
+		add := func(kind string, n int, name string, hits []Hit) {
+			for _, h := range hits {
+				if h.Level < LevelWarning {
 					continue
 				}
-				lvl := "требует проверки"
-				if h.Level == LevelMatch {
-					lvl = "СОВПАДЕНИЕ"
-				}
-				b.WriteString(fmt.Sprintf("  %d. %s — %s, %s: %s\r\n", i+1, r.Customer.FullName(), lvl, h.List.Short, hitText(h)))
+				lvl, _ := levelName(h.Level)
+				b.WriteString(fmt.Sprintf("  %s %d. %s — %s, %s: %s\r\n", kind, n, name, lvl, h.List.Short, hitText(h)))
 			}
+		}
+		for i, r := range res.Results {
+			add("Физлицо", i+1, r.Customer.FullName(), r.Hits)
+		}
+		for i, r := range res.Orgs {
+			add("Юрлицо", i+1, r.Org.Title(), r.Hits)
 		}
 	}
 	severe := 0

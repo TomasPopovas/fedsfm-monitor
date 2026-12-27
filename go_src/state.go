@@ -35,6 +35,7 @@ type CheckState struct {
 	LastReport  string `json:"last_report,omitempty"`
 	Matches     int    `json:"matches"`
 	Possible    int    `json:"possible"`
+	Warnings    int    `json:"warnings"`
 }
 
 func NewState() State {

@@ -8,7 +8,7 @@ package main
 //   oon       — CONSOLIDATED_LIST СБ ООН (русская версия: имена кириллицей)
 //
 // Разбор потоковый (encoding/xml Token), в память попадают только нужные поля
-// физических лиц. Юридические лица пропускаются: проверяем людей.
+// физических и юридических лиц.
 
 import (
 	"archive/zip"
@@ -34,6 +34,31 @@ type ListPerson struct {
 	INNs     []string
 	SNILSs   []string
 	Docs     []string // серия+номер документа: только буквы и цифры, верхний регистр
+	Addrs    []Address
+}
+
+// ListOrg — организация из перечня в нормализованном виде.
+type ListOrg struct {
+	ID      string
+	Display string   // название как в перечне
+	Names   []string // названия без кавычек, пробелов и формы собственности
+	Quoted  []string // то, что стояло в кавычках: у «ФОНД "РОМАШКА"» — РОМАШКА
+	INNs    []string
+	OGRNs   []string
+	Addrs   []Address
+}
+
+func (o *ListOrg) addName(raw string) {
+	if raw = strings.TrimSpace(raw); raw == "" {
+		return
+	}
+	if o.Display == "" {
+		o.Display = strings.Join(strings.Fields(raw), " ")
+	}
+	addUnique(&o.Names, orgKey(raw))
+	for _, q := range quotedKeys(raw) {
+		addUnique(&o.Quoted, q)
+	}
 }
 
 // ListData — один разобранный перечень.
@@ -44,6 +69,8 @@ type ListData struct {
 	Date    string // дата перечня ДД.ММ.ГГГГ
 	File    string // путь к файлу, из которого читали
 	Persons []ListPerson
+	Orgs    []ListOrg
+	OrgErr  error // юрлица из перечня прочитать не удалось
 	Err     error // перечень не найден или не разобран
 }
 
@@ -184,11 +211,12 @@ func LoadCheckLists(base string) []*ListData {
 			ld.Err = fmt.Errorf("чтение %s: %w", path, err)
 			continue
 		}
+		unknown := 0
 		switch spec.Key {
 		case "oon":
-			ld.Persons, ld.Date, err = parseOON(data)
+			ld.Persons, ld.Orgs, ld.Date, err = parseOON(data)
 		default:
-			ld.Persons, ld.Date, err = parseRosfinList(data)
+			ld.Persons, ld.Orgs, unknown, ld.Date, err = parseRosfinList(data)
 		}
 		if err != nil {
 			ld.Err = fmt.Errorf("разбор %s: %w", filepath.Base(path), err)
@@ -196,6 +224,13 @@ func LoadCheckLists(base string) []*ListData {
 		}
 		if len(ld.Persons) == 0 {
 			ld.Err = fmt.Errorf("в файле %s не найдено ни одного физического лица — формат изменился?", filepath.Base(path))
+		}
+		// Молча «совпадений нет» писать нельзя, если организации не прочитались.
+		// В перечне МВК их может не быть вовсе, в двух других они есть всегда.
+		if unknown > 0 {
+			ld.OrgErr = fmt.Errorf("не распознано записей: %d — формат изменился?", unknown)
+		} else if len(ld.Orgs) == 0 && spec.Key != "mvk" {
+			ld.OrgErr = fmt.Errorf("не найдено ни одной организации — формат изменился?")
 		}
 	}
 	return out
@@ -221,18 +256,21 @@ func newXMLDecoder(data []byte) *xml.Decoder {
 
 // parseRosfinList разбирает перечень террористов и перечень МВК: у них общая
 // структура субъекта (ИдСубъекта, ФЛ/ФИО, ДатаРождения, ИНН, СНИЛС,
-// СписокДокументов, СписокДрНаименований).
-func parseRosfinList(data []byte) ([]ListPerson, string, error) {
+// СписокДокументов, СписокДрНаименований; Орг/Наименование, ИНН, ОГРН).
+// СписокАдресов лежит рядом с ФЛ и Орг, а не внутри них. unknown — сколько
+// субъектов не удалось отнести ни к физлицам, ни к юрлицам.
+func parseRosfinList(data []byte) (persons []ListPerson, orgs []ListOrg, unknown int, listDate string, err error) {
 	dec := newXMLDecoder(data)
 	var (
-		stack    []string
-		persons  []ListPerson
-		listDate string
-		cur      *ListPerson
-		isFL     bool
-		text     strings.Builder
-		docSer   string
-		docNum   string
+		stack  []string
+		cur    *ListPerson
+		org    ListOrg
+		isFL   bool
+		isUL   bool // текущий субъект — юрлицо
+		inUL   bool // мы внутри элемента Орг
+		text   strings.Builder
+		docSer string
+		docNum string
 	)
 	parent := func(n int) string { // n=1 — родитель текущего элемента
 		if len(stack)-1-n >= 0 {
@@ -254,7 +292,7 @@ func parseRosfinList(data []byte) ([]ListPerson, string, error) {
 			break
 		}
 		if err != nil {
-			return nil, "", err
+			return nil, nil, 0, "", err
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
@@ -264,12 +302,16 @@ func parseRosfinList(data []byte) ([]ListPerson, string, error) {
 			switch name {
 			case "Субъект":
 				if inActual() && cur == nil {
-					cur = &ListPerson{}
-					isFL = false
+					cur, org = &ListPerson{}, ListOrg{}
+					isFL, isUL = false, false
 				}
 			case "ФЛ":
 				if cur != nil {
 					isFL = true
+				}
+			case "Орг", "ЮЛ":
+				if cur != nil {
+					isUL, inUL = true, true
 				}
 			case "Документ":
 				docSer, docNum = "", ""
@@ -290,7 +332,29 @@ func parseRosfinList(data []byte) ([]ListPerson, string, error) {
 				if isFL && (len(cur.Names) > 0 || len(cur.Surnames) > 0) {
 					persons = append(persons, *cur)
 				}
+				if isUL && (len(org.Names) > 0 || len(org.INNs) > 0 || len(org.OGRNs) > 0) {
+					org.ID, org.Addrs = cur.ID, cur.Addrs
+					orgs = append(orgs, org)
+				}
+				if !isFL && !isUL {
+					unknown++
+				}
 				cur = nil
+			case name == "ТекстАдреса" && p == "Адрес":
+				if val != "" {
+					cur.Addrs = append(cur.Addrs, ParseAddress(val))
+				}
+			case name == "Орг" || name == "ЮЛ":
+				inUL = false
+			case inUL:
+				switch {
+				case strings.HasPrefix(name, "Наименование") && (p == "Орг" || p == "ЮЛ" || p == "ДрНаименование"):
+					org.addName(val)
+				case name == "ИНН":
+					addUnique(&org.INNs, digitsOnly(val))
+				case strings.HasPrefix(name, "ОГРН"):
+					addUnique(&org.OGRNs, digitsOnly(val))
+				}
 			case name == "ИдСубъекта" && p == "Субъект":
 				cur.ID = val
 			case name == "ФИО" && p == "ФЛ":
@@ -306,7 +370,7 @@ func parseRosfinList(data []byte) ([]ListPerson, string, error) {
 				}
 			case name == "ГодРождения" && (p == "ФЛ" || p == "ДрНаименование"):
 				addUnique(&cur.Years, val)
-			case name == "ИНН" && p == "ФЛ":
+			case name == "ИНН" && (p == "ФЛ" || p == "ДрНаименование"):
 				addUnique(&cur.INNs, digitsOnly(val))
 			case name == "СНИЛС" && p == "ФЛ":
 				addUnique(&cur.SNILSs, digitsOnly(val))
@@ -337,17 +401,20 @@ func parseRosfinList(data []byte) ([]ListPerson, string, error) {
 			persons[i].Display = persons[i].Names[0]
 		}
 	}
-	return persons, listDate, nil
+	return persons, orgs, unknown, listDate, nil
 }
 
-// parseOON разбирает сводный перечень СБ ООН (только INDIVIDUAL).
-func parseOON(data []byte) ([]ListPerson, string, error) {
+// parseOON разбирает сводный перечень СБ ООН (INDIVIDUAL и ENTITY).
+func parseOON(data []byte) ([]ListPerson, []ListOrg, string, error) {
 	dec := newXMLDecoder(data)
 	var (
 		stack    []string
 		persons  []ListPerson
 		listDate string
+		orgs     []ListOrg
 		cur      *ListPerson
+		org      *ListOrg
+		addr     map[string]string // части адреса
 		text     strings.Builder
 		parts    [4]string
 	)
@@ -363,7 +430,7 @@ func parseOON(data []byte) ([]ListPerson, string, error) {
 			break
 		}
 		if err != nil {
-			return nil, "", err
+			return nil, nil, "", err
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
@@ -381,6 +448,12 @@ func parseOON(data []byte) ([]ListPerson, string, error) {
 				cur = &ListPerson{}
 				parts = [4]string{}
 			}
+			if name == "ENTITY" {
+				org = &ListOrg{}
+			}
+			if name == "INDIVIDUAL_ADDRESS" || name == "ENTITY_ADDRESS" {
+				addr = map[string]string{}
+			}
 		case xml.CharData:
 			text.Write(t)
 		case xml.EndElement:
@@ -388,6 +461,33 @@ func parseOON(data []byte) ([]ListPerson, string, error) {
 			val := strings.TrimSpace(text.String())
 			text.Reset()
 			p := parent()
+			if addr != nil && (p == "INDIVIDUAL_ADDRESS" || p == "ENTITY_ADDRESS") {
+				addr[name] = val
+			}
+			if name == "INDIVIDUAL_ADDRESS" || name == "ENTITY_ADDRESS" {
+				if a := oonAddress(addr); a.Raw != "" {
+					if cur != nil {
+						cur.Addrs = append(cur.Addrs, a)
+					} else if org != nil {
+						org.Addrs = append(org.Addrs, a)
+					}
+				}
+				addr = nil
+			}
+			if org != nil {
+				switch {
+				case name == "ENTITY":
+					if len(org.Names) > 0 {
+						orgs = append(orgs, *org)
+					}
+					org = nil
+				case name == "REFERENCE_NUMBER" && p == "ENTITY":
+					org.ID = val
+				case (name == "FIRST_NAME" || name == "NAME_ORIGINAL_SCRIPT") && p == "ENTITY",
+					name == "ALIAS_NAME" && p == "ENTITY_ALIAS":
+					org.addName(val)
+				}
+			}
 			if cur != nil {
 				switch {
 				case name == "INDIVIDUAL":
@@ -431,7 +531,21 @@ func parseOON(data []byte) ([]ListPerson, string, error) {
 			}
 		}
 	}
-	return persons, listDate, nil
+	return persons, orgs, listDate, nil
+}
+
+// oonAddress собирает адрес из полей перечня ООН.
+func oonAddress(f map[string]string) Address {
+	var show []string
+	for _, k := range []string{"COUNTRY", "STATE_PROVINCE", "CITY", "STREET", "NOTE"} {
+		addUnique(&show, f[k])
+	}
+	a := ParseAddress(f["STREET"])
+	if f["CITY"] != "" {
+		a = ParseAddress("Г. " + f["CITY"] + ", " + f["STREET"])
+	}
+	a.Raw = strings.Join(strings.Fields(strings.Join(show, ", ")), " ")
+	return a
 }
 
 // oonDate: время генерации перечня в UTC -> дата по Москве.

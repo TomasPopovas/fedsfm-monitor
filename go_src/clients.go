@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -20,6 +21,7 @@ import (
 
 // Customer — клиент из списка.
 type Customer struct {
+	Sheet      string // лист Excel
 	Row        int    // номер строки в Excel
 	Surname    string // как в файле, без лишних пробелов
 	Name       string
@@ -29,6 +31,7 @@ type Customer struct {
 	BirthPlace string
 	INN        string // только цифры
 	SNILS      string // только цифры
+	Addrs      []Address
 
 	normFull    string // нормализованное «ФАМИЛИЯ ИМЯ ОТЧЕСТВО»
 	normSurname string
@@ -42,6 +45,7 @@ func (c Customer) FullName() string {
 
 // Issue — замечание к строке списка.
 type Issue struct {
+	Sheet    string
 	Row      int
 	Customer string
 	Field    string
@@ -74,48 +78,128 @@ func normHeader(s string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
 
-// ReadClients читает список клиентов из xlsx.
-func ReadClients(path string) ([]Customer, []Issue, error) {
+// maxHeaderRow — в скольких первых строках листа ищем заголовки.
+const maxHeaderRow = 15
+
+// ReadClients читает из xlsx физлиц и юрлиц. Что на листе, определяется по
+// заголовкам: «Фамилия» или «ФИО» — физлица; «Наименование», ИНН, ОГРН — юрлица.
+// Имена и порядок листов значения не имеют.
+func ReadClients(path string) ([]Customer, []OrgClient, []Issue, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	sheet, err := ReadFirstSheet(data)
+	sheets, err := ReadSheets(data)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
+	var (
+		clients []Customer
+		orgs    []OrgClient
+		issues  []Issue
+		known   int
+	)
+	for _, sh := range sheets {
+		if len(sh.Rows) == 0 {
+			continue
+		}
+		if c, iss, ok := readPersonSheet(sh); ok {
+			clients, issues, known = append(clients, c...), append(issues, iss...), known+1
+			continue
+		}
+		if o, iss, ok := readOrgSheet(sh); ok {
+			orgs, issues, known = append(orgs, o...), append(issues, iss...), known+1
+			continue
+		}
+		issues = append(issues, Issue{Sheet: sh.Name, Row: 1, Field: "лист",
+			Problem: "не найдены заголовки: для физлиц нужна колонка «Фамилия» или «ФИО», для юрлиц — «Наименование», «ИНН», «ОГРН»",
+			Action:  "лист НЕ проверялся", Severe: true})
+	}
+	if known == 0 {
+		return nil, nil, nil, fmt.Errorf("ни на одном листе в первых %d строках не найдены заголовки: для физлиц нужна колонка «Фамилия» или «ФИО», для юрлиц — «Наименование», «ИНН», «ОГРН»", maxHeaderRow)
+	}
+	return clients, orgs, issues, nil
+}
 
-	// Ищем строку заголовков в первых 15 строках.
+// isAddressHeader: «Адрес», «Адрес регистрации», «Юридический адрес»...
+func isAddressHeader(h string) bool {
+	if strings.Contains(h, "почт") && strings.Contains(h, "электрон") || strings.Contains(h, "mail") {
+		return false
+	}
+	return strings.Contains(h, "адрес") || h == "прописка" || h == "место жительства" || h == "место нахождения"
+}
+
+// readAddrs собирает адреса строки из всех адресных колонок.
+func readAddrs(sheet *XSheet, row int, cols []int) []Address {
+	var out []Address
+	for _, c := range cols {
+		if t := strings.TrimSpace(sheet.Cell(row, c).Text); t != "" {
+			out = append(out, ParseAddress(t))
+		}
+	}
+	return out
+}
+
+// addrIssues — замечания к адресам, которые не удалось разобрать.
+func addrIssues(row int, addrs []Address) []Issue {
+	var out []Issue
+	for _, a := range addrs {
+		var miss []string
+		if len(a.Place) == 0 {
+			miss = append(miss, "населённый пункт")
+		}
+		if a.House == "" {
+			miss = append(miss, "номер дома")
+		}
+		if len(miss) > 0 {
+			out = append(out, Issue{Row: row, Field: "Адрес", Problem: "не удалось определить: " + strings.Join(miss, ", ") + " («" + a.Raw + "»)",
+				Action: "сверка по адресу неполная; пишите как «г. Москва, ул. Ленина, д. 5, кв. 12»", Severe: true})
+		}
+	}
+	return out
+}
+
+func sortedCols(row map[int]XCell) []int {
+	keys := make([]int, 0, len(row))
+	for k := range row {
+		keys = append(keys, k)
+	}
+	sort.Ints(keys)
+	return keys
+}
+
+// readPersonSheet читает лист физлиц; ok=false — на листе нет нужных заголовков.
+func readPersonSheet(sheet *XSheet) (clients []Customer, issues []Issue, ok bool) {
 	headerRow := 0
 	cols := map[string]int{}
+	var addrCols []int
 	for _, r := range sortedKeys(sheet.Rows) {
-		if r > 15 {
+		if r > maxHeaderRow {
 			break
 		}
 		found := map[string]int{}
-		for c, cell := range sheet.Rows[r] {
-			h := normHeader(cell.Text)
+		addrCols = nil
+		for _, c := range sortedCols(sheet.Rows[r]) {
+			h := normHeader(sheet.Rows[r][c].Text)
+			if isAddressHeader(h) {
+				addrCols = append(addrCols, c)
+				continue
+			}
 			for key, aliases := range headerAliases {
-				for _, a := range aliases {
-					if h == a {
-						if _, dup := found[key]; !dup {
-							found[key] = c
-						}
-					}
+				if _, dup := found[key]; !dup && contains(aliases, h) {
+					found[key] = c
 				}
 			}
 		}
-		if _, ok := found["surname"]; ok {
-			headerRow, cols = r, found
-			break
-		}
-		if _, ok := found["fio"]; ok {
+		_, surname := found["surname"]
+		_, fio := found["fio"]
+		if surname || fio {
 			headerRow, cols = r, found
 			break
 		}
 	}
 	if headerRow == 0 {
-		return nil, nil, fmt.Errorf("в первых 15 строках листа «%s» не найден заголовок с колонкой «Фамилия» или «ФИО»", sheet.Name)
+		return nil, nil, false
 	}
 
 	get := func(row int, key string) XCell {
@@ -126,8 +210,6 @@ func ReadClients(path string) ([]Customer, []Issue, error) {
 		return sheet.Cell(row, c)
 	}
 
-	var clients []Customer
-	var issues []Issue
 	for _, r := range sortedKeys(sheet.Rows) {
 		if r <= headerRow {
 			continue
@@ -136,6 +218,15 @@ func ReadClients(path string) ([]Customer, []Issue, error) {
 		if c == nil {
 			continue
 		}
+		c.Sheet, c.Addrs = sheet.Name, readAddrs(sheet, r, addrCols)
+		ai := addrIssues(r, c.Addrs)
+		if len(addrCols) > 0 && len(c.Addrs) == 0 {
+			ai = append(ai, Issue{Row: r, Field: "Адрес", Problem: "не заполнен", Action: "сверка по адресу не выполнялась"})
+		}
+		for i := range ai {
+			ai[i].Customer = c.FullName()
+		}
+		iss = append(iss, ai...)
 		clients = append(clients, *c)
 		issues = append(issues, iss...)
 	}
@@ -163,7 +254,14 @@ func ReadClients(path string) ([]Customer, []Issue, error) {
 				Action:  "проверка по этому полю не выполнялась", Severe: need.key == "dob"})
 		}
 	}
-	return clients, issues, nil
+	if len(addrCols) == 0 {
+		issues = append(issues, Issue{Row: headerRow, Field: "Адрес", Problem: "в файле нет колонки «Адрес»",
+			Action: "сверка по адресу не выполнялась"})
+	}
+	for i := range issues {
+		issues[i].Sheet = sheet.Name
+	}
+	return clients, issues, true
 }
 
 func parseClientRow(row int, get func(int, string) XCell, date1904 bool) (*Customer, []Issue) {

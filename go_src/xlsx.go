@@ -1,6 +1,6 @@
 package main
 
-// Минимальная работа с xlsx на стандартной библиотеке: чтение первого листа
+// Минимальная работа с xlsx на стандартной библиотеке: чтение листов книги
 // (список клиентов) и запись простого оформленного отчёта.
 //
 // Чтение возвращает ячейки как текст плюс признак «ячейка была числом»:
@@ -46,6 +46,15 @@ func (s *XSheet) Cell(row, col int) XCell {
 
 // ReadFirstSheet читает первый лист книги.
 func ReadFirstSheet(data []byte) (*XSheet, error) {
+	sheets, err := ReadSheets(data)
+	if err != nil {
+		return nil, err
+	}
+	return sheets[0], nil
+}
+
+// ReadSheets читает все листы книги в их порядке.
+func ReadSheets(data []byte) ([]*XSheet, error) {
 	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		return nil, fmt.Errorf("файл не является xlsx (zip): %w", err)
@@ -88,7 +97,7 @@ func ReadFirstSheet(data []byte) (*XSheet, error) {
 		return nil, fmt.Errorf("в книге нет листов")
 	}
 
-	sheetPath := "xl/worksheets/sheet1.xml"
+	targets := map[string]string{} // r:id -> путь внутри архива
 	if relData, err := readFile("xl/_rels/workbook.xml.rels"); err == nil {
 		var rels struct {
 			Rel []struct {
@@ -98,13 +107,10 @@ func ReadFirstSheet(data []byte) (*XSheet, error) {
 		}
 		if xml.Unmarshal(relData, &rels) == nil {
 			for _, r := range rels.Rel {
-				if r.ID == wb.Sheets[0].RID {
-					t := r.Target
-					if strings.HasPrefix(t, "/") {
-						sheetPath = strings.TrimPrefix(t, "/")
-					} else {
-						sheetPath = path.Clean("xl/" + t)
-					}
+				if strings.HasPrefix(r.Target, "/") {
+					targets[r.ID] = strings.TrimPrefix(r.Target, "/")
+				} else {
+					targets[r.ID] = path.Clean("xl/" + r.Target)
 				}
 			}
 		}
@@ -119,19 +125,33 @@ func ReadFirstSheet(data []byte) (*XSheet, error) {
 		}
 	}
 
-	shData, err := readFile(sheetPath)
-	if err != nil {
-		return nil, err
+	var out []*XSheet
+	for i, ws := range wb.Sheets {
+		sheetPath, ok := targets[ws.RID]
+		if !ok {
+			sheetPath = fmt.Sprintf("xl/worksheets/sheet%d.xml", i+1)
+		}
+		if strings.Contains(sheetPath, "chartsheets/") { // лист-диаграмма, ячеек нет
+			continue
+		}
+		shData, err := readFile(sheetPath)
+		if err != nil {
+			return nil, err
+		}
+		sheet := &XSheet{
+			Name:     ws.Name,
+			Rows:     map[int]map[int]XCell{},
+			Date1904: wb.Pr.Date1904 == "1" || strings.EqualFold(wb.Pr.Date1904, "true"),
+		}
+		if err := parseSheet(shData, shared, sheet); err != nil {
+			return nil, fmt.Errorf("лист %s: %w", sheet.Name, err)
+		}
+		out = append(out, sheet)
 	}
-	sheet := &XSheet{
-		Name:     wb.Sheets[0].Name,
-		Rows:     map[int]map[int]XCell{},
-		Date1904: wb.Pr.Date1904 == "1" || strings.EqualFold(wb.Pr.Date1904, "true"),
+	if len(out) == 0 {
+		return nil, fmt.Errorf("в книге нет листов с данными")
 	}
-	if err := parseSheet(shData, shared, sheet); err != nil {
-		return nil, fmt.Errorf("лист %s: %w", sheet.Name, err)
-	}
-	return sheet, nil
+	return out, nil
 }
 
 func parseSharedStrings(data []byte) ([]string, error) {
@@ -354,6 +374,7 @@ const (
 	StOK       = 6 // нет совпадений: зелёный фон
 	StBold     = 7 // жирный без рамки, с переносом
 	StWrap     = 8 // обычный с переносом
+	StWarn     = 9 // предупреждение: оранжевый фон
 )
 
 // WCell — ячейка для записи.
@@ -438,20 +459,21 @@ const reportStylesXML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <font><b/><sz val="14"/><name val="Calibri"/><family val="2"/></font>
 <font><b/><sz val="11"/><name val="Calibri"/><family val="2"/></font>
 </fonts>
-<fills count="6">
+<fills count="7">
 <fill><patternFill patternType="none"/></fill>
 <fill><patternFill patternType="gray125"/></fill>
 <fill><patternFill patternType="solid"><fgColor rgb="FFD9D9D9"/><bgColor indexed="64"/></patternFill></fill>
 <fill><patternFill patternType="solid"><fgColor rgb="FFFFC7CE"/><bgColor indexed="64"/></patternFill></fill>
 <fill><patternFill patternType="solid"><fgColor rgb="FFFFEB9C"/><bgColor indexed="64"/></patternFill></fill>
 <fill><patternFill patternType="solid"><fgColor rgb="FFC6EFCE"/><bgColor indexed="64"/></patternFill></fill>
+<fill><patternFill patternType="solid"><fgColor rgb="FFFFD8A8"/><bgColor indexed="64"/></patternFill></fill>
 </fills>
 <borders count="2">
 <border><left/><right/><top/><bottom/><diagonal/></border>
 <border><left style="thin"><color auto="1"/></left><right style="thin"><color auto="1"/></right><top style="thin"><color auto="1"/></top><bottom style="thin"><color auto="1"/></bottom><diagonal/></border>
 </borders>
 <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
-<cellXfs count="9">
+<cellXfs count="10">
 <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
 <xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>
 <xf numFmtId="0" fontId="2" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>
@@ -461,6 +483,7 @@ const reportStylesXML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <xf numFmtId="0" fontId="0" fillId="5" borderId="1" xfId="0" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center" wrapText="1"/></xf>
 <xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf>
 <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf>
+<xf numFmtId="0" fontId="0" fillId="6" borderId="1" xfId="0" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center" wrapText="1"/></xf>
 </cellXfs>
 <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
 </styleSheet>`
